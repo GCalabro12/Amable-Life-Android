@@ -41,6 +41,13 @@ import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential;
 import android.view.Gravity;
 import android.view.View;
 import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.content.ClipData;
+import android.content.ContentValues;
+import android.provider.MediaStore;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import android.webkit.SslErrorHandler;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -65,6 +72,9 @@ public class MainActivity extends Activity {
     private static final String HOST = "gcalabro12.github.io";
     private static final int REQ_DICTAR = 42;
     private static final int REQ_MIC = 4;
+    private static final int REQ_ARCHIVO = 43;
+    /** 2.63: la web está esperando a que se elija un archivo */
+    private ValueCallback<Uri[]> eligiendo;
     /** 2.55: asistente de la web: escucha sin el cuadro de Google y habla con su propia voz */
     private SpeechRecognizer escucha;
     private boolean escuchaFin;
@@ -150,6 +160,13 @@ public class MainActivity extends Activity {
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         web.addJavascriptInterface(new Puente(), "AndroidEquilibra");
+        // 2.63: sin esto no se abre el selector de archivos ni salen las preguntas de confirmar de la web
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> cb, FileChooserParams params) {
+                return elegirArchivo(cb, params);
+            }
+        });
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
@@ -293,6 +310,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        if (req == REQ_ARCHIVO) { archivoElegido(res, data); return; }
         if (req != REQ_DICTAR) return;
         String texto = null;
         if (res == RESULT_OK && data != null) {
@@ -300,6 +318,55 @@ public class MainActivity extends Activity {
             if (r != null && !r.isEmpty()) texto = r.get(0);
         }
         enviarDictado(texto, texto == null ? "No se ha entendido nada. Vuelve a intentarlo." : null);
+    }
+
+    /** 2.63: abre el selector de archivos del teléfono (copias, calendarios, imágenes). */
+    private boolean elegirArchivo(ValueCallback<Uri[]> cb, WebChromeClient.FileChooserParams params) {
+        if (eligiendo != null) eligiendo.onReceiveValue(null);
+        eligiendo = cb;
+        boolean soloImagenes = params.getAcceptTypes().length > 0;
+        for (String a : params.getAcceptTypes()) if (a == null || !a.startsWith("image/")) soloImagenes = false;
+        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType(soloImagenes ? "image/*" : "*/*");   // los .ics y .csv llegan con tipos muy distintos según el teléfono
+        if (params.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try { startActivityForResult(Intent.createChooser(i, "Elige el archivo"), REQ_ARCHIVO); }
+        catch (ActivityNotFoundException e) { eligiendo = null; return false; }
+        return true;
+    }
+
+    private void archivoElegido(int res, Intent data) {
+        if (eligiendo == null) return;
+        Uri[] elegidos = null;
+        if (res == RESULT_OK && data != null) {
+            ClipData varios = data.getClipData();
+            if (varios != null) {
+                elegidos = new Uri[varios.getItemCount()];
+                for (int n = 0; n < elegidos.length; n++) elegidos[n] = varios.getItemAt(n).getUri();
+            } else if (data.getData() != null) elegidos = new Uri[]{ data.getData() };
+        }
+        eligiendo.onReceiveValue(elegidos);
+        eligiendo = null;
+    }
+
+    /** 2.63: guarda un archivo de texto en «Descargas». Antes de Android 10 devuelve false (la web copia el texto). */
+    private boolean guardarEnDescargas(String nombre, String texto, String tipo) {
+        if (Build.VERSION.SDK_INT < 29) return false;
+        Uri destino = null;
+        try {
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.MediaColumns.DISPLAY_NAME, nombre.replaceAll("[\\\\/:*?\"<>|]", "_"));
+            v.put(MediaStore.MediaColumns.MIME_TYPE, tipo.split(";")[0].trim());
+            destino = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            if (destino == null) return false;
+            try (OutputStream o = getContentResolver().openOutputStream(destino)) {
+                o.write(texto.getBytes(StandardCharsets.UTF_8));
+            }
+            return true;
+        } catch (Exception e) {
+            if (destino != null) try { getContentResolver().delete(destino, null, null); } catch (RuntimeException ignored) {}
+            return false;
+        }
     }
 
     /** Entrar con Google dentro de la app: el teléfono enseña sus cuentas de Google y devuelve un token a la web. */
@@ -531,6 +598,10 @@ public class MainActivity extends Activity {
 
         /** Entrar con Google (cuentas del teléfono). Responde con window.nativeGoogle(idToken, error). */
         @JavascriptInterface public void googleLogin() { runOnUiThread(MainActivity.this::entrarConGoogle); }
+
+        @JavascriptInterface public boolean guardarArchivo(String nombre, String texto, String tipo) {
+            return guardarEnDescargas(nombre, texto, tipo);
+        }
 
         @JavascriptInterface public String version() {
             try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
